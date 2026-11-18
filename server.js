@@ -63,6 +63,7 @@ async function sendWhatsApp(to, body) {
       }
     );
     if (!res.ok) console.error("WhatsApp send failed:", res.status, await res.text());
+    else console.log("WhatsApp send OK to", to);
     return res.ok;
   } catch (err) {
     console.error("WhatsApp send error:", err.message);
@@ -728,12 +729,16 @@ app.get("/webhook", (req, res) => {
 // ---------- Webhook receiver ----------
 app.post("/webhook", async (req, res) => {
   res.sendStatus(200); // Meta ko foran 200 dein, processing baad mein
+  console.log("WEBHOOK POST received:", JSON.stringify(req.body).slice(0, 800));
   try {
     const entries = req.body.entry || [];
+    let messageCount = 0;
     for (const entry of entries) {
       for (const change of entry.changes || []) {
         const value = change.value || {};
         for (const msg of value.messages || []) {
+          messageCount++;
+          console.log(`Incoming message #${messageCount}: from=${msg.from} type=${msg.type}`);
           const from = msg.from;
           if (msg.type === "text") {
             await handleMessage(from, msg.text?.body || "", "text");
@@ -745,6 +750,7 @@ app.post("/webhook", async (req, res) => {
         }
       }
     }
+    if (messageCount === 0) console.log("WEBHOOK POST: no messages in payload (status update ya aur event ho sakta hai)");
   } catch (err) {
     console.error("Webhook error:", err);
   }
