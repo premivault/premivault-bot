@@ -714,6 +714,224 @@ async function handleMessage(from, text, msgType, imageId) {
   }
 }
 
+// ---------- Forgot password (code-based reset, website ke liye) ----------
+// Website ka forgot-password UI in endpoints ko call karta hai:
+//   POST /api/reset-request  { email }                 -> 6-digit code Gmail par bhejta hai
+//   POST /api/reset-verify   { email, code, newPassword } -> code check kar ke Firebase
+//                                                              Auth user ka password badalta hai
+// Reset code sirf memory mein rehta hai (single Render instance, koi database nahi).
+// Secrets sirf env vars se aate hain — yahan kabhi hardcode nahi:
+//   GMAIL_USER, GMAIL_APP_PASSWORD (Gmail SMTP, App Password)
+//   FIREBASE_SERVICE_ACCOUNT (base64-encoded service-account JSON)
+// Code kabhi log NAHI hota.
+
+const crypto = require("crypto");
+const RESET_CODE_TTL_MS = 10 * 60 * 1000; // 10 minute
+const RESET_CODE_MAX_ATTEMPTS = 5; // ghalat code ki koshishen, phir code khatam
+const RESET_REQUESTS_PER_HOUR = 3; // aik email par aik ghante mein zyada se zyada 3 code
+const RESET_IP_WINDOW_MS = 15 * 60 * 1000; // IP rate limit window
+const RESET_IP_MAX_REQUESTS = 20; // aik IP se 15 minute mein zyada se zyada 20 calls
+
+// resetCodes: email -> { code, expiresAt, attempts }
+// resetRequestLog: email -> [request timestamps, pichle ghante ke]
+const resetCodes = new Map();
+const resetRequestLog = new Map();
+// resetIpLog: ip -> [request timestamps, pichle 15 minute ke]
+const resetIpLog = new Map();
+
+function normalizeResetEmail(email) {
+  return String(email || "").trim().toLowerCase();
+}
+function isValidEmail(email) {
+  return typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
+}
+function isValidResetCode(code) {
+  return typeof code === "string" && /^\d{6}$/.test(code.trim());
+}
+// Purani/expired entries saaf karna (har request par halka sa cleanup).
+function pruneResetStores(now) {
+  for (const [email, entry] of resetCodes) {
+    if (entry.expiresAt <= now) resetCodes.delete(email);
+  }
+  for (const [email, stamps] of resetRequestLog) {
+    const fresh = stamps.filter((t) => now - t < 60 * 60 * 1000);
+    if (fresh.length) resetRequestLog.set(email, fresh);
+    else resetRequestLog.delete(email);
+  }
+  for (const [ip, stamps] of resetIpLog) {
+    const fresh = stamps.filter((t) => now - t < RESET_IP_WINDOW_MS);
+    if (fresh.length) resetIpLog.set(ip, fresh);
+    else resetIpLog.delete(ip);
+  }
+}
+function resetIpAllowed(req) {
+  const now = Date.now();
+  pruneResetStores(now);
+  const ip = req.ip || req.socket?.remoteAddress || "unknown";
+  const stamps = resetIpLog.get(ip) || [];
+  if (stamps.length >= RESET_IP_MAX_REQUESTS) return false;
+  stamps.push(now);
+  resetIpLog.set(ip, stamps);
+  return true;
+}
+
+// Gmail transporter — sirf tab banta hai jab GMAIL_USER + GMAIL_APP_PASSWORD dono hon.
+let mailTransporter = null;
+function getMailer() {
+  if (mailTransporter) return mailTransporter;
+  const user = process.env.GMAIL_USER || "";
+  const pass = process.env.GMAIL_APP_PASSWORD || "";
+  if (!user || !pass) return null;
+  const nodemailer = require("nodemailer");
+  mailTransporter = nodemailer.createTransport({
+    service: "gmail",
+    auth: { user, pass },
+  });
+  return mailTransporter;
+}
+
+// Firebase Admin — sirf tab init hota hai jab FIREBASE_SERVICE_ACCOUNT (base64) ho.
+let adminAuth = null;
+let adminInitTried = false;
+function getAdminAuth() {
+  if (adminAuth) return adminAuth;
+  if (adminInitTried) return null;
+  adminInitTried = true;
+  const saValue = process.env.FIREBASE_SERVICE_ACCOUNT || "";
+  if (!saValue) return null;
+  try {
+    const admin = require("firebase-admin");
+    let serviceAccount;
+    try {
+      serviceAccount = JSON.parse(Buffer.from(saValue, "base64").toString("utf8"));
+    } catch (e) {
+      serviceAccount = JSON.parse(saValue);
+    }
+    if (admin.apps.length === 0) {
+      admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+    }
+    adminAuth = admin.auth();
+    return adminAuth;
+  } catch (err) {
+    console.error("Firebase Admin init failed:", err.message);
+    return null;
+  }
+}
+
+function resetError(res, status, message) {
+  return res.status(status).json({ ok: false, error: message });
+}
+
+// POST /api/reset-request — { email } -> 6-digit code Gmail par bhejo.
+// Account exist karta hai ya nahi, ye kabhi reveal nahi hota: har valid
+// email par hamesha "code sent" jaisa response aata hai (agar email configured ho).
+app.post("/api/reset-request", async (req, res) => {
+  if (!resetIpAllowed(req)) {
+    return resetError(res, 429, "Too many requests. Please try again later.");
+  }
+  const email = normalizeResetEmail(req.body?.email);
+  if (!isValidEmail(email)) {
+    return resetError(res, 400, "Please enter a valid email address.");
+  }
+  const mailer = getMailer();
+  if (!mailer) {
+    return resetError(res, 503, "Password reset email is not configured yet. Please contact support.");
+  }
+
+  const now = Date.now();
+  const stamps = resetRequestLog.get(email) || [];
+  const recent = stamps.filter((t) => now - t < 60 * 60 * 1000);
+  if (recent.length >= RESET_REQUESTS_PER_HOUR) {
+    return resetError(res, 429, "Too many reset requests for this email. Please try again in an hour.");
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000)); // 6 digits, kabhi log nahi karna
+  resetCodes.set(email, { code, expiresAt: now + RESET_CODE_TTL_MS, attempts: 0 });
+  recent.push(now);
+  resetRequestLog.set(email, recent);
+
+  try {
+    await mailer.sendMail({
+      from: process.env.GMAIL_USER,
+      to: email,
+      subject: "PremiVault — Password Reset Code",
+      text:
+        `Assalam-o-Alaikum,\n\n` +
+        `Aap ne PremiVault account ka password reset karne ki request ki hai.\n\n` +
+        `Aap ka reset code: ${code}\n\n` +
+        `Ye code 10 minute ke liye valid hai. Kisi ko bhi ye code share na karein.\n` +
+        `Agar aap ne ye request nahi ki thi, to is email ko ignore kar dein.\n\n` +
+        `— PremiVault`,
+    });
+    console.log(`Reset code email sent to ${email}`);
+    return res.json({ ok: true, message: "Reset code sent to your email. It is valid for 10 minutes." });
+  } catch (err) {
+    console.error("Reset code email failed:", err.message);
+    resetCodes.delete(email);
+    return resetError(res, 500, "Could not send the reset email. Please try again later.");
+  }
+});
+
+// POST /api/reset-verify — { email, code, newPassword } -> code check kar ke password badlo.
+app.post("/api/reset-verify", async (req, res) => {
+  if (!resetIpAllowed(req)) {
+    return resetError(res, 429, "Too many requests. Please try again later.");
+  }
+  const email = normalizeResetEmail(req.body?.email);
+  const code = String(req.body?.code || "").trim();
+  const newPassword = String(req.body?.newPassword || "");
+  if (!isValidEmail(email)) {
+    return resetError(res, 400, "Please enter a valid email address.");
+  }
+  if (!isValidResetCode(code)) {
+    return resetError(res, 400, "Please enter the 6-digit code sent to your email.");
+  }
+  if (newPassword.length < 6) {
+    return resetError(res, 400, "New password must be at least 6 characters.");
+  }
+
+  // Pehle config check — code tab hi consume ho jab reset asal mein possible ho.
+  const auth = getAdminAuth();
+  if (!auth) {
+    return resetError(res, 503, "Password reset is not configured yet. Please contact support.");
+  }
+
+  const entry = resetCodes.get(email);
+  // Generic error: code ghalat ho, expired ho, ya account na ho — sab par ek jaisa
+  // message, taake koi ye na jaan sake ke account exist karta hai ya nahi.
+  const genericError = "Invalid or expired code. Please request a new code.";
+  if (!entry || entry.expiresAt <= Date.now()) {
+    if (entry) resetCodes.delete(email);
+    return resetError(res, 400, genericError);
+  }
+  if (entry.attempts >= RESET_CODE_MAX_ATTEMPTS) {
+    resetCodes.delete(email);
+    return resetError(res, 400, genericError);
+  }
+  if (entry.code !== code) {
+    entry.attempts += 1;
+    if (entry.attempts >= RESET_CODE_MAX_ATTEMPTS) resetCodes.delete(email);
+    return resetError(res, 400, genericError);
+  }
+
+  // Code sahi hai — ab password badlo, phir code khatam.
+  try {
+    const user = await auth.getUserByEmail(email);
+    await auth.updateUser(user.uid, { password: newPassword });
+    resetCodes.delete(email);
+    console.log(`Password reset successful for ${email}`);
+    return res.json({ ok: true, message: "Password updated successfully. You can now log in with your new password." });
+  } catch (err) {
+    // auth/user-not-found bhi generic error — account existence leak nahi karni.
+    if (err.code === "auth/user-not-found") {
+      resetCodes.delete(email);
+      return resetError(res, 400, genericError);
+    }
+    console.error("Password reset failed:", err.message);
+    return resetError(res, 500, "Could not reset the password. Please try again later.");
+  }
+});
+
 // ---------- Webhook verification (Meta) ----------
 // GET /webhook?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...
 app.get("/webhook", (req, res) => {
